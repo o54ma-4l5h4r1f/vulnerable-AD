@@ -66,7 +66,7 @@ Write-Good "NoLMHash = 0  (LM hashes stored and transmitted)"
 Set-ItemProperty -Path $lsaKey -Name "LmCompatibilityLevel" -Value 0 -Type DWord -Force
 Write-Good "LmCompatibilityLevel = 0  (LM + NTLMv1, no NTLMv2 requirement)"
 
-# RestrictRemoteSam — Windows Server 2016+ blocks SAMR calls (querydispinfo,
+# RestrictRemoteSam  -  Windows Server 2016+ blocks SAMR calls (querydispinfo,
 # enumdomusers, RID cycling) via this SDDL even when RestrictAnonymousSAM=0.
 # Step 1: remove from live registry immediately.
 Remove-ItemProperty -Path $lsaKey -Name "RestrictRemoteSam" -Force -ErrorAction SilentlyContinue
@@ -74,7 +74,7 @@ Write-Good "RestrictRemoteSam removed from registry"
 
 # Step 2: remove it from the Default Domain Controllers Policy GptTmpl.inf.
 # On a DC, domain GPO settings (processed by scecli every ~90 min) overwrite
-# direct registry edits — so the registry fix above is wiped on the next
+# direct registry edits  -  so the registry fix above is wiped on the next
 # gpupdate unless we also purge the setting from the GPO's security template.
 Write-Info "Patching Default Domain Controllers Policy GptTmpl.inf..."
 try {
@@ -106,17 +106,17 @@ try {
             }
         }
 
-        # Apply the corrected GPO immediately — after this, gpupdate will no
+        # Apply the corrected GPO immediately  -  after this, gpupdate will no
         # longer restore RestrictRemoteSam on refresh cycles.
         gpupdate /force /quiet 2>$null
         # Re-delete from registry in case gpupdate re-applied a stale cached version
         Remove-ItemProperty -Path $lsaKey -Name "RestrictRemoteSam" -Force -ErrorAction SilentlyContinue
-        Write-Good "gpupdate applied — RestrictRemoteSam fix is now GPO-persistent"
+        Write-Good "gpupdate applied  -  RestrictRemoteSam fix is now GPO-persistent"
     } else {
         Write-Bad "GptTmpl.inf not found at: $gptTmplPath"
     }
 } catch {
-    Write-Bad "GPO patch failed: $_ — registry-only fix applied (may reset on gpupdate)"
+    Write-Bad "GPO patch failed: $_  -  registry-only fix applied (may reset on gpupdate)"
 }
 
 # Disable LSASS protection (RunAsPPL) so tools can interact with it
@@ -206,7 +206,7 @@ Restart-Service -Name "NTDS" -Force
 Write-Good "NTDS service restarted"
 
 # -----------------------------------------------------------------------
-# 4. SMB SIGNING — DISABLE ON BOTH SERVER AND CLIENT
+# 4. SMB SIGNING  -  DISABLE ON BOTH SERVER AND CLIENT
 #    Required for NTLM relay attacks (Responder, ntlmrelayx, etc.)
 # -----------------------------------------------------------------------
 Write-Head "SMB Signing"
@@ -231,7 +231,7 @@ Set-ItemProperty -Path $smbClientKey -Name "EnableSecuritySignature"  -Value 0 -
 Write-Good "SMB client signing disabled via registry"
 
 # -----------------------------------------------------------------------
-# 5. SMBv1 — ENABLE
+# 5. SMBv1  -  ENABLE
 #    Many older pentest tools (Metasploit EternalBlue, smbclient legacy,
 #    enum4linux, etc.) require SMBv1 to function.
 # -----------------------------------------------------------------------
@@ -263,8 +263,8 @@ If (Test-Path $mrxKey) {
 }
 
 # -----------------------------------------------------------------------
-# 6. FIREWALL — OPEN ALL RELEVANT PORTS
-#    Uses ONLY netsh and registry — avoids Set-NetFirewallProfile and
+# 6. FIREWALL  -  OPEN ALL RELEVANT PORTS
+#    Uses ONLY netsh and registry  -  avoids Set-NetFirewallProfile and
 #    New-NetFirewallRule which require MpsSvc (error 1753 when stopped).
 # -----------------------------------------------------------------------
 Write-Head "Firewall Rules"
@@ -293,7 +293,7 @@ netsh advfirewall set publicprofile state off         2>$null
 Write-Good "Firewall disabled via netsh advfirewall (all profiles)"
 
 # --- netsh: add explicit inbound allow rules (survives if fw gets re-enabled) ---
-# netsh works even when MpsSvc is stopped — writes directly to policy store
+# netsh works even when MpsSvc is stopped  -  writes directly to policy store
 $netshRules = @(
     @{ Name="Lab-SMB-445";     Proto="TCP"; Port="445"  },
     @{ Name="Lab-NetBIOS-137"; Proto="UDP"; Port="137"  },
@@ -369,7 +369,7 @@ Write-Good "LMHosts lookup enabled"
 # -----------------------------------------------------------------------
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Magenta
-Write-Host "  Configuration applied — test with:" -ForegroundColor White
+Write-Host "  Configuration applied  -  test with:" -ForegroundColor White
 Write-Host ""
 Write-Host "  # Null session / RPC enumeration:" -ForegroundColor Gray
 Write-Host "  rpcclient -U '' -N <TARGET>" -ForegroundColor Yellow
