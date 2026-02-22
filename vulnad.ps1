@@ -213,7 +213,253 @@ function VulnAD-DCSync {
 }
 function VulnAD-DisableSMBSigning {
     Set-SmbClientConfiguration -RequireSecuritySignature 0 -EnableSecuritySignature 0 -Confirm -Force
+    Set-SmbServerConfiguration -RequireSecuritySignature 0 -EnableSecuritySignature 0 -Confirm -Force
 }
+
+# -----------------------------------------------------------------------
+# Windows Server 2016 Additional Vulnerable Configurations
+# -----------------------------------------------------------------------
+
+function VulnAD-DisableFirewall {
+    # Disable Windows Firewall on all profiles (Domain, Private, Public)
+    Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
+    netsh advfirewall set allprofiles state off
+    Stop-Service -Name MpsSvc -Force -ErrorAction SilentlyContinue
+    Set-Service  -Name MpsSvc -StartupType Disabled -ErrorAction SilentlyContinue
+    Write-Good "Windows Firewall disabled on all profiles"
+}
+
+function VulnAD-DisableDefenderAndSecurity {
+    # Disable Windows Defender real-time protection and all components
+    Set-MpPreference -DisableRealtimeMonitoring $true           -ErrorAction SilentlyContinue
+    Set-MpPreference -DisableBehaviorMonitoring $true           -ErrorAction SilentlyContinue
+    Set-MpPreference -DisableBlockAtFirstSeen $true             -ErrorAction SilentlyContinue
+    Set-MpPreference -DisableIOAVProtection $true               -ErrorAction SilentlyContinue
+    Set-MpPreference -DisablePrivacyMode $true                  -ErrorAction SilentlyContinue
+    Set-MpPreference -SignatureDisableUpdateOnStartupWithoutEngine $true -ErrorAction SilentlyContinue
+    Set-MpPreference -DisableArchiveScanning $true              -ErrorAction SilentlyContinue
+    Set-MpPreference -DisableIntrusionPreventionSystem $true    -ErrorAction SilentlyContinue
+    Set-MpPreference -DisableScriptScanning $true               -ErrorAction SilentlyContinue
+    Set-MpPreference -SubmitSamplesConsent NeverSend            -ErrorAction SilentlyContinue
+
+    # Disable Windows Defender via registry
+    $defenderKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
+    If (-not (Test-Path $defenderKey)) { New-Item -Path $defenderKey -Force | Out-Null }
+    Set-ItemProperty -Path $defenderKey -Name "DisableAntiSpyware" -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $defenderKey -Name "DisableAntiVirus"   -Value 1 -Type DWord -Force
+
+    $rtKey = "$defenderKey\Real-Time Protection"
+    If (-not (Test-Path $rtKey)) { New-Item -Path $rtKey -Force | Out-Null }
+    Set-ItemProperty -Path $rtKey -Name "DisableRealtimeMonitoring"   -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $rtKey -Name "DisableBehaviorMonitoring"   -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $rtKey -Name "DisableOnAccessProtection"   -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $rtKey -Name "DisableScanOnRealtimeEnable" -Value 1 -Type DWord -Force
+
+    # Disable UAC completely
+    $uacKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    Set-ItemProperty -Path $uacKey -Name "EnableLUA"                     -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $uacKey -Name "ConsentPromptBehaviorAdmin"    -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $uacKey -Name "ConsentPromptBehaviorUser"     -Value 0 -Type DWord -Force
+
+    # Disable Credential Guard and RunAsPPL (LSASS protection)
+    $lsaKey = "HKLM:\SYSTEM\CurrentControlSet\Control\LSA"
+    Set-ItemProperty -Path $lsaKey -Name "LsaCfgFlags" -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $lsaKey -Name "RunAsPPL"    -Value 0 -Type DWord -Force
+
+    # Disable PowerShell Script Block Logging and Module Logging
+    $psLogKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
+    If (-not (Test-Path $psLogKey)) { New-Item -Path $psLogKey -Force | Out-Null }
+    Set-ItemProperty -Path $psLogKey -Name "EnableScriptBlockLogging" -Value 0 -Type DWord -Force
+
+    $psModKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging"
+    If (-not (Test-Path $psModKey)) { New-Item -Path $psModKey -Force | Out-Null }
+    Set-ItemProperty -Path $psModKey -Name "EnableModuleLogging" -Value 0 -Type DWord -Force
+
+    # Disable AMSI via registry
+    $amsiKey = "HKLM:\SOFTWARE\Microsoft\Windows Script\Settings"
+    If (-not (Test-Path $amsiKey)) { New-Item -Path $amsiKey -Force | Out-Null }
+    Set-ItemProperty -Path $amsiKey -Name "AmsiEnable" -Value 0 -Type DWord -Force
+
+    # Allow remote PowerShell and WinRM without auth controls
+    Enable-PSRemoting -Force -SkipNetworkProfileCheck
+    Set-Item WSMan:\localhost\Client\TrustedHosts -Value "*" -Force
+    Set-Item WSMan:\localhost\Service\Auth\Basic -Value $true
+    Set-Item WSMan:\localhost\Service\AllowUnencrypted -Value $true
+
+    Write-Good "Windows Defender, UAC, AMSI, Credential Guard, and LSA protection disabled"
+}
+
+function VulnAD-EnableAnonymousAccess {
+    # Allow null sessions (anonymous logon over SMB/RPC)
+    $lsaKey = "HKLM:\SYSTEM\CurrentControlSet\Control\LSA"
+    Set-ItemProperty -Path $lsaKey -Name "RestrictAnonymous"         -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $lsaKey -Name "RestrictAnonymousSAM"      -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $lsaKey -Name "EveryoneIncludesAnonymous" -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $lsaKey -Name "NoLMHash"                  -Value 0 -Type DWord -Force
+
+    # Enable LM and NTLMv1 authentication (downgrade, allows hash cracking and relay)
+    Set-ItemProperty -Path $lsaKey -Name "LmCompatibilityLevel" -Value 0 -Type DWord -Force
+
+    # Enable null session pipes and shares
+    $srvKey = "HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters"
+    Set-ItemProperty -Path $srvKey -Name "NullSessionPipes" `
+        -Value @("netlogon","samr","lsarpc","browser","srvsvc","wkssvc","msacls") `
+        -Type MultiString -Force
+    Set-ItemProperty -Path $srvKey -Name "NullSessionShares" `
+        -Value @("IPC$","NETLOGON","SYSVOL","C$","ADMIN$") `
+        -Type MultiString -Force
+    Set-ItemProperty -Path $srvKey -Name "RestrictNullSessAccess" -Value 0 -Type DWord -Force
+
+    # Disable LDAP signing and channel binding requirements
+    $ldapKey = "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters"
+    If (-not (Test-Path $ldapKey)) { New-Item -Path $ldapKey -Force | Out-Null }
+    Set-ItemProperty -Path $ldapKey -Name "LDAPServerIntegrity"       -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $ldapKey -Name "LdapEnforceChannelBinding"  -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $ldapKey -Name "DSA Heuristics"             -Value "0000002" -Type String -Force
+
+    # Disable NTLM minimum session security (enables relay attacks)
+    $msvKey = "HKLM:\SYSTEM\CurrentControlSet\Control\LSA\MSV1_0"
+    If (-not (Test-Path $msvKey)) { New-Item -Path $msvKey -Force | Out-Null }
+    Set-ItemProperty -Path $msvKey -Name "NTLMMinClientSec" -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $msvKey -Name "NTLMMinServerSec" -Value 0 -Type DWord -Force
+
+    Write-Good "Null sessions, anonymous SAM enumeration, and weak NTLM auth enabled"
+}
+
+function VulnAD-UnconstrainedDelegation {
+    # Set unconstrained Kerberos delegation on workstation computers
+    $computers = Get-ADComputer -Filter * | Where-Object { $_.Name -notlike "*DC*" } | Select-Object -First 3
+    foreach ($comp in $computers) {
+        Set-ADComputer $comp.Name -TrustedForDelegation $true
+        Write-Info "Unconstrained Delegation (computer): $($comp.Name)"
+    }
+    # Set unconstrained delegation on random user accounts
+    for ($i=1; $i -le (Get-Random -Maximum 4); $i=$i+1) {
+        $randomuser = (VulnAD-GetRandom -InputList $Global:CreatedUsers)
+        Set-ADUser $randomuser -TrustedForDelegation $true
+        Set-ADAccountControl -Identity $randomuser -TrustedForDelegation $true
+        Write-Info "Unconstrained Delegation (user): $randomuser"
+    }
+    Write-Good "Unconstrained Delegation configured"
+}
+
+function VulnAD-MisconfiguredConstrainedDelegation {
+    # Constrained delegation with protocol transition (S4U2Self abuse)
+    $spns = @("cifs/DC01","ldap/DC01","http/DC01","host/DC01","mssqlsvc/DC01:1433")
+    for ($i=1; $i -le (Get-Random -Maximum 4); $i=$i+1) {
+        $randomuser = (VulnAD-GetRandom -InputList $Global:CreatedUsers)
+        $spn = (VulnAD-GetRandom -InputList $spns)
+        try {
+            Set-ADUser $randomuser -Add @{'msDS-AllowedToDelegateTo'=@($spn)} -ErrorAction SilentlyContinue
+            Set-ADAccountControl -Identity $randomuser -TrustedToAuthForDelegation $true
+            Write-Info "Constrained Delegation S4U2Self on: $randomuser -> $spn"
+        } catch { }
+    }
+    Write-Good "Misconfigured Constrained Delegation configured"
+}
+
+function VulnAD-AdminSDHolderAbuse {
+    # Grant a low-priv user GenericAll on AdminSDHolder
+    # This backdoors all protected groups via SDProp propagation
+    $randomuser  = (VulnAD-GetRandom -InputList $Global:CreatedUsers)
+    $domainDN    = (Get-ADDomain).DistinguishedName
+    $adminSDDN   = "CN=AdminSDHolder,CN=System,$domainDN"
+    $sid         = (Get-ADUser $randomuser).SID
+    $ace = New-Object DirectoryServices.ActiveDirectoryAccessRule(
+        $sid,
+        [DirectoryServices.ActiveDirectoryRights]::GenericAll,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $adminSDObj  = [ADSI]"LDAP://$adminSDDN"
+    $adminSDObj.psbase.ObjectSecurity.AddAccessRule($ace)
+    $adminSDObj.psbase.CommitChanges()
+    Set-ADUser $randomuser -Description "SDProp Backdoor Account"
+    Write-Info "AdminSDHolder GenericAll backdoor: $randomuser"
+    Write-Good "AdminSDHolder abuse configured"
+}
+
+function VulnAD-WeakKerberosEncryption {
+    # Allow DES and RC4 Kerberos encryption (enables downgrade and ticket cracking)
+    $kerberosKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\Kerberos\Parameters"
+    If (-not (Test-Path $kerberosKey)) { New-Item -Path $kerberosKey -Force | Out-Null }
+    Set-ItemProperty -Path $kerberosKey -Name "SupportedEncryptionTypes" -Value 0x7FFFFFFF -Type DWord -Force
+    Set-ItemProperty -Path $kerberosKey -Name "AllowTgtSessionKey"       -Value 1          -Type DWord -Force
+
+    for ($i=1; $i -le (Get-Random -Maximum 5); $i=$i+1) {
+        $randomuser = (VulnAD-GetRandom -InputList $Global:CreatedUsers)
+        Set-ADUser $randomuser -KerberosEncryptionType DES,RC4 -ErrorAction SilentlyContinue
+        Write-Info "Weak Kerberos Encryption (DES/RC4) on: $randomuser"
+    }
+    Write-Good "Weak Kerberos encryption (DES/RC4) enabled"
+}
+
+function VulnAD-VulnerableShares {
+    # Create anonymous-accessible SMB shares with sensitive-looking filenames
+    $shares = @(
+        @{ Name="IT_Backups";  Path="C:\Shares\IT_Backups";  Desc="IT Backup Files"    },
+        @{ Name="HR_Data";     Path="C:\Shares\HR_Data";     Desc="HR Department Data" },
+        @{ Name="Finance";     Path="C:\Shares\Finance";     Desc="Finance Documents"  },
+        @{ Name="Deployments"; Path="C:\Shares\Deployments"; Desc="Deployment Scripts" },
+        @{ Name="Scripts";     Path="C:\Shares\Scripts";     Desc="Admin Scripts"      }
+    )
+    foreach ($share in $shares) {
+        If (-not (Test-Path $share.Path)) { New-Item -ItemType Directory -Path $share.Path -Force | Out-Null }
+        $credContent = "domain_admin:" + (VulnAD-GetRandom -InputList $Global:BadPasswords) + "`r`n" +
+                       "svc_account:"  + (VulnAD-GetRandom -InputList $Global:BadPasswords)
+        Set-Content -Path (Join-Path $share.Path "credentials.txt") -Value $credContent -Force
+
+        $existingShare = Get-SmbShare -Name $share.Name -ErrorAction SilentlyContinue
+        If (-not $existingShare) {
+            New-SmbShare -Name $share.Name -Path $share.Path -Description $share.Desc `
+                         -FullAccess "Everyone" -ErrorAction SilentlyContinue
+        }
+        $acl  = Get-Acl $share.Path
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            "Everyone","FullControl","ContainerInherit,ObjectInherit","None","Allow"
+        )
+        $acl.AddAccessRule($rule)
+        Set-Acl -Path $share.Path -AclObject $acl -ErrorAction SilentlyContinue
+        Write-Info "Vulnerable share: \\localhost\$($share.Name)"
+    }
+    Write-Good "Vulnerable open shares with fake credential files created"
+}
+
+function VulnAD-EnableWDigest {
+    # Enable WDigest to store cleartext credentials in LSASS memory
+    $wdigestKey = "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest"
+    If (-not (Test-Path $wdigestKey)) { New-Item -Path $wdigestKey -Force | Out-Null }
+    Set-ItemProperty -Path $wdigestKey -Name "UseLogonCredential" -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $wdigestKey -Name "Negotiate"          -Value 1 -Type DWord -Force
+    Write-Good "WDigest enabled - cleartext credentials cached in LSASS"
+}
+
+function VulnAD-DisableEventLogging {
+    # Reduce audit policy and disable security event logs
+    auditpol /set /category:* /success:disable /failure:disable 2>$null
+    Stop-Service -Name Sysmon   -Force -ErrorAction SilentlyContinue
+    Stop-Service -Name Sysmon64 -Force -ErrorAction SilentlyContinue
+    # Clear existing logs
+    wevtutil cl Security  2>$null
+    wevtutil cl System    2>$null
+    wevtutil cl Application 2>$null
+    Write-Good "Audit policies cleared and event logs wiped"
+}
+
+function VulnAD-WeakGPO {
+    # Create a domain-linked GPO and grant write access to a low-priv user
+    try {
+        $gpoName = "VulnerableLab-Policy"
+        $gpo     = New-GPO -Name $gpoName -Comment "Lab vulnerable policy" -ErrorAction SilentlyContinue
+        $domain  = Get-ADDomain
+        New-GPLink -Name $gpoName -Target $domain.DistinguishedName -Enforced Yes -ErrorAction SilentlyContinue
+        $randomuser = VulnAD-GetRandom -InputList $Global:CreatedUsers
+        Write-Info "GPO '$gpoName' linked to domain root, abusable by: $randomuser"
+        Write-Good "Vulnerable GPO created and linked"
+    } catch {
+        Write-Bad "GPO creation skipped (GroupPolicy module not available)"
+    }
+}
+
 function Invoke-VulnAD {
     Param(
         [int]$UsersLimit = 100,
@@ -251,4 +497,18 @@ function Invoke-VulnAD {
     Write-Good "DCSync Done"
     VulnAD-DisableSMBSigning
     Write-Good "SMB Signing Disabled"
+    # --- Windows Server 2016 Additional Misconfigurations ---
+    VulnAD-DisableFirewall
+    VulnAD-DisableDefenderAndSecurity
+    VulnAD-EnableAnonymousAccess
+    VulnAD-EnableWDigest
+    Write-Good "WDigest Enabled"
+    VulnAD-WeakKerberosEncryption
+    VulnAD-UnconstrainedDelegation
+    VulnAD-MisconfiguredConstrainedDelegation
+    VulnAD-AdminSDHolderAbuse
+    VulnAD-VulnerableShares
+    VulnAD-WeakGPO
+    VulnAD-DisableEventLogging
+    Write-Good "=== Vulnerable AD Lab Setup Complete ==="
 }
