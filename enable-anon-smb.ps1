@@ -66,10 +66,42 @@ Write-Good "NoLMHash = 0  (LM hashes stored and transmitted)"
 Set-ItemProperty -Path $lsaKey -Name "LmCompatibilityLevel" -Value 0 -Type DWord -Force
 Write-Good "LmCompatibilityLevel = 0  (LM + NTLMv1, no NTLMv2 requirement)"
 
+# RestrictRemoteSam — Windows Server 2016+ blocks SAMR calls (querydispinfo,
+# enumdomusers, RID cycling) via this SDDL even when RestrictAnonymousSAM=0.
+# Deleting the value removes the restriction entirely.
+Remove-ItemProperty -Path $lsaKey -Name "RestrictRemoteSam" -Force -ErrorAction SilentlyContinue
+Write-Good "RestrictRemoteSam removed  (anonymous SAMR/querydispinfo/enumdomusers unblocked)"
+
 # Disable LSASS protection (RunAsPPL) so tools can interact with it
 Set-ItemProperty -Path $lsaKey -Name "RunAsPPL"    -Value 0 -Type DWord -Force
 Set-ItemProperty -Path $lsaKey -Name "LsaCfgFlags" -Value 0 -Type DWord -Force
 Write-Good "LSA protection (RunAsPPL / Credential Guard) disabled"
+
+# Bake the anonymous-access settings into the local security policy database
+# so that a future "gpupdate /force" does NOT reset them back.
+# secedit writes the .inf to the security DB which takes precedence over GPO
+# application for local security option values.
+$secInf = @"
+[Unicode]
+Unicode=yes
+[System Access]
+[Event Audit]
+[Registry Values]
+MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymous=4,0
+MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymousSam=4,0
+MACHINE\System\CurrentControlSet\Control\Lsa\EveryoneIncludesAnonymous=4,1
+MACHINE\System\CurrentControlSet\Control\Lsa\LmCompatibilityLevel=4,0
+MACHINE\System\CurrentControlSet\Control\Lsa\NoLMHash=4,0
+[Privilege Rights]
+[Version]
+signature="`$CHICAGO`$"
+Revision=1
+"@
+$infPath = "$env:TEMP\vuln-anon.inf"
+$sdbPath = "$env:TEMP\vuln-anon.sdb"
+$secInf | Out-File -FilePath $infPath -Encoding Unicode -Force
+secedit /configure /db $sdbPath /cfg $infPath /overwrite /quiet 2>$null
+Write-Good "secedit: anonymous-access settings committed to local security policy DB (GPO-refresh-resistant)"
 
 # Disable NTLM minimum session security (removes signing/sealing requirement)
 $msvKey = "HKLM:\SYSTEM\CurrentControlSet\Control\LSA\MSV1_0"
@@ -294,6 +326,22 @@ foreach ($svc in $services) {
     Restart-Service -Name $svc -Force -ErrorAction SilentlyContinue
     Write-Good "Restarted service: $svc"
 }
+
+# Enable NetBIOS over TCP/IP on all adapters so nbtstat/nmblookup can reach the DC
+# (fixes "No reply from <IP>" in enum4linux nbtstat section)
+$netAdapters = Get-WmiObject -Class Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True"
+foreach ($adapter in $netAdapters) {
+    # 0 = Enable NetBT via DHCP, 1 = Enable, 2 = Disable
+    $adapter.SetTcpipNetbios(1) | Out-Null
+}
+Write-Good "NetBIOS over TCP/IP enabled on all adapters (nbtstat port 137/UDP active)"
+
+# Also ensure lmhosts lookup is enabled
+$netbiosKey = "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters"
+If (Test-Path $netbiosKey) {
+    Set-ItemProperty -Path $netbiosKey -Name "EnableLMHOSTS" -Value 1 -Type DWord -Force
+}
+Write-Good "LMHosts lookup enabled"
 
 # -----------------------------------------------------------------------
 # SUMMARY
