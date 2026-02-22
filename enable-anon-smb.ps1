@@ -68,40 +68,61 @@ Write-Good "LmCompatibilityLevel = 0  (LM + NTLMv1, no NTLMv2 requirement)"
 
 # RestrictRemoteSam — Windows Server 2016+ blocks SAMR calls (querydispinfo,
 # enumdomusers, RID cycling) via this SDDL even when RestrictAnonymousSAM=0.
-# Deleting the value removes the restriction entirely.
+# Step 1: remove from live registry immediately.
 Remove-ItemProperty -Path $lsaKey -Name "RestrictRemoteSam" -Force -ErrorAction SilentlyContinue
-Write-Good "RestrictRemoteSam removed  (anonymous SAMR/querydispinfo/enumdomusers unblocked)"
+Write-Good "RestrictRemoteSam removed from registry"
+
+# Step 2: remove it from the Default Domain Controllers Policy GptTmpl.inf.
+# On a DC, domain GPO settings (processed by scecli every ~90 min) overwrite
+# direct registry edits — so the registry fix above is wiped on the next
+# gpupdate unless we also purge the setting from the GPO's security template.
+Write-Info "Patching Default Domain Controllers Policy GptTmpl.inf..."
+try {
+    $dcGpo        = Get-GPO -Name "Default Domain Controllers Policy" -ErrorAction Stop
+    $gpoGuidFmt   = "{$($dcGpo.Id.ToString().ToUpper())}"
+    $domainDns    = (Get-ADDomain -ErrorAction Stop).DNSRoot
+    $gptTmplPath  = "\\$domainDns\SYSVOL\$domainDns\Policies\$gpoGuidFmt\Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
+    $gptIniPath   = "\\$domainDns\SYSVOL\$domainDns\Policies\$gpoGuidFmt\GPT.ini"
+
+    if (Test-Path $gptTmplPath) {
+        $raw     = [System.IO.File]::ReadAllText($gptTmplPath, [System.Text.Encoding]::Unicode)
+        # Remove the RestrictRemoteSam=... line from the [Registry Values] block
+        $cleaned = $raw -replace "(?im)^MACHINE\\System\\CurrentControlSet\\Control\\Lsa\\RestrictRemoteSam=.*\r?\n", ""
+        if ($cleaned -ne $raw) {
+            [System.IO.File]::WriteAllText($gptTmplPath, $cleaned, [System.Text.Encoding]::Unicode)
+            Write-Good "RestrictRemoteSam removed from GptTmpl.inf (GPO will no longer re-apply it)"
+        } else {
+            Write-Info "RestrictRemoteSam not present in GptTmpl.inf (already clean)"
+        }
+
+        # Bump GPT.ini version so domain members (including this DC) pick up the change
+        if (Test-Path $gptIniPath) {
+            $ini = Get-Content $gptIniPath -Raw
+            if ($ini -match "Version=(\d+)") {
+                $newVer = [int]$Matches[1] + 1
+                $ini    = $ini -replace "Version=\d+", "Version=$newVer"
+                [System.IO.File]::WriteAllText($gptIniPath, $ini, [System.Text.Encoding]::ASCII)
+                Write-Good "GPT.ini version bumped to $newVer"
+            }
+        }
+
+        # Apply the corrected GPO immediately — after this, gpupdate will no
+        # longer restore RestrictRemoteSam on refresh cycles.
+        gpupdate /force /quiet 2>$null
+        # Re-delete from registry in case gpupdate re-applied a stale cached version
+        Remove-ItemProperty -Path $lsaKey -Name "RestrictRemoteSam" -Force -ErrorAction SilentlyContinue
+        Write-Good "gpupdate applied — RestrictRemoteSam fix is now GPO-persistent"
+    } else {
+        Write-Bad "GptTmpl.inf not found at: $gptTmplPath"
+    }
+} catch {
+    Write-Bad "GPO patch failed: $_ — registry-only fix applied (may reset on gpupdate)"
+}
 
 # Disable LSASS protection (RunAsPPL) so tools can interact with it
 Set-ItemProperty -Path $lsaKey -Name "RunAsPPL"    -Value 0 -Type DWord -Force
 Set-ItemProperty -Path $lsaKey -Name "LsaCfgFlags" -Value 0 -Type DWord -Force
 Write-Good "LSA protection (RunAsPPL / Credential Guard) disabled"
-
-# Bake the anonymous-access settings into the local security policy database
-# so that a future "gpupdate /force" does NOT reset them back.
-# secedit writes the .inf to the security DB which takes precedence over GPO
-# application for local security option values.
-$secInf = @"
-[Unicode]
-Unicode=yes
-[System Access]
-[Event Audit]
-[Registry Values]
-MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymous=4,0
-MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymousSam=4,0
-MACHINE\System\CurrentControlSet\Control\Lsa\EveryoneIncludesAnonymous=4,1
-MACHINE\System\CurrentControlSet\Control\Lsa\LmCompatibilityLevel=4,0
-MACHINE\System\CurrentControlSet\Control\Lsa\NoLMHash=4,0
-[Privilege Rights]
-[Version]
-signature="`$CHICAGO`$"
-Revision=1
-"@
-$infPath = "$env:TEMP\vuln-anon.inf"
-$sdbPath = "$env:TEMP\vuln-anon.sdb"
-$secInf | Out-File -FilePath $infPath -Encoding Unicode -Force
-secedit /configure /db $sdbPath /cfg $infPath /overwrite /quiet 2>$null
-Write-Good "secedit: anonymous-access settings committed to local security policy DB (GPO-refresh-resistant)"
 
 # Disable NTLM minimum session security (removes signing/sealing requirement)
 $msvKey = "HKLM:\SYSTEM\CurrentControlSet\Control\LSA\MSV1_0"
