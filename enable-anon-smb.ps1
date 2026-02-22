@@ -211,40 +211,69 @@ If (Test-Path $mrxKey) {
 
 # -----------------------------------------------------------------------
 # 6. FIREWALL — OPEN ALL RELEVANT PORTS
-#    Even with signing disabled, the firewall may still block connections.
+#    Uses ONLY netsh and registry — avoids Set-NetFirewallProfile and
+#    New-NetFirewallRule which require MpsSvc (error 1753 when stopped).
 # -----------------------------------------------------------------------
 Write-Head "Firewall Rules"
 
-# Disable firewall entirely for lab use
-Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
-netsh advfirewall set allprofiles state off 2>$null
-Write-Good "Windows Firewall disabled on all profiles"
+# --- Registry: disable all profiles directly (works without MpsSvc) ---
+$fwProfiles = @(
+    "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile",
+    "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
+    "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile"
+)
+foreach ($p in $fwProfiles) {
+    If (Test-Path $p) {
+        Set-ItemProperty -Path $p -Name "EnableFirewall"               -Value 0 -Type DWord -Force
+        Set-ItemProperty -Path $p -Name "DisableNotifications"         -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $p -Name "DoNotAllowExceptions"         -Value 0 -Type DWord -Force
+        Set-ItemProperty -Path $p -Name "DisableUnicastResponsesToMulticastBroadcast" -Value 0 -Type DWord -Force
+    }
+}
+Write-Good "Firewall disabled via registry (all three profiles)"
 
-# Also add explicit allow rules in case firewall gets re-enabled
-$ruleDefs = @(
-    @{ Name="Lab-SMB-445";    Port=445;  Proto="TCP"; Desc="SMB (anonymous access)" },
-    @{ Name="Lab-SMB-137";    Port=137;  Proto="UDP"; Desc="NetBIOS Name Service"   },
-    @{ Name="Lab-SMB-138";    Port=138;  Proto="UDP"; Desc="NetBIOS Datagram"       },
-    @{ Name="Lab-SMB-139";    Port=139;  Proto="TCP"; Desc="NetBIOS Session"        },
-    @{ Name="Lab-LDAP-389";   Port=389;  Proto="TCP"; Desc="LDAP (anonymous)"       },
-    @{ Name="Lab-LDAPS-636";  Port=636;  Proto="TCP"; Desc="LDAP over SSL"          },
-    @{ Name="Lab-RPC-135";    Port=135;  Proto="TCP"; Desc="RPC Endpoint Mapper"    },
-    @{ Name="Lab-LDAP-3268";  Port=3268; Proto="TCP"; Desc="Global Catalog LDAP"    },
-    @{ Name="Lab-LDAP-3269";  Port=3269; Proto="TCP"; Desc="Global Catalog LDAPS"   },
-    @{ Name="Lab-WinRM-5985"; Port=5985; Proto="TCP"; Desc="WinRM HTTP"             },
-    @{ Name="Lab-WinRM-5986"; Port=5986; Proto="TCP"; Desc="WinRM HTTPS"            },
-    @{ Name="Lab-Kerberos-88";Port=88;   Proto="TCP"; Desc="Kerberos"               }
+# --- netsh: also turn off all profiles and clear existing rules ---
+netsh advfirewall set allprofiles state off           2>$null
+netsh advfirewall set domainprofile state off         2>$null
+netsh advfirewall set privateprofile state off        2>$null
+netsh advfirewall set publicprofile state off         2>$null
+Write-Good "Firewall disabled via netsh advfirewall (all profiles)"
+
+# --- netsh: add explicit inbound allow rules (survives if fw gets re-enabled) ---
+# netsh works even when MpsSvc is stopped — writes directly to policy store
+$netshRules = @(
+    @{ Name="Lab-SMB-445";     Proto="TCP"; Port="445"  },
+    @{ Name="Lab-NetBIOS-137"; Proto="UDP"; Port="137"  },
+    @{ Name="Lab-NetBIOS-138"; Proto="UDP"; Port="138"  },
+    @{ Name="Lab-NetBIOS-139"; Proto="TCP"; Port="139"  },
+    @{ Name="Lab-LDAP-389";    Proto="TCP"; Port="389"  },
+    @{ Name="Lab-LDAPS-636";   Proto="TCP"; Port="636"  },
+    @{ Name="Lab-RPC-135";     Proto="TCP"; Port="135"  },
+    @{ Name="Lab-GC-3268";     Proto="TCP"; Port="3268" },
+    @{ Name="Lab-GC-3269";     Proto="TCP"; Port="3269" },
+    @{ Name="Lab-WinRM-5985";  Proto="TCP"; Port="5985" },
+    @{ Name="Lab-WinRM-5986";  Proto="TCP"; Port="5986" },
+    @{ Name="Lab-Kerberos-88"; Proto="TCP"; Port="88"   }
 )
 
-foreach ($r in $ruleDefs) {
-    $exists = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
-    if (-not $exists) {
-        New-NetFirewallRule -DisplayName $r.Name `
-            -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port `
-            -Action Allow -Profile Any -Description $r.Desc | Out-Null
-    }
-    Write-Good "Firewall allow rule: $($r.Name)  ($($r.Proto)/$($r.Port))"
+foreach ($r in $netshRules) {
+    # Delete first (ignore error if not present), then re-add
+    netsh advfirewall firewall delete rule name="$($r.Name)" 2>$null
+    netsh advfirewall firewall add rule `
+        name="$($r.Name)" `
+        dir=in `
+        action=allow `
+        protocol=$($r.Proto) `
+        localport=$($r.Port) `
+        profile=any 2>$null
+    Write-Good "Firewall allow rule (netsh): $($r.Name)  ($($r.Proto)/$($r.Port))"
 }
+
+# --- Stop and permanently disable MpsSvc (Windows Firewall service) ---
+# Done LAST so netsh calls above still succeed
+sc.exe config MpsSvc start= disabled 2>$null
+sc.exe stop   MpsSvc                 2>$null
+Write-Good "MpsSvc (Windows Firewall service) stopped and disabled"
 
 # -----------------------------------------------------------------------
 # 7. ADDITIONAL: ENABLE REMOTE REGISTRY (needed by some RPC tools)
